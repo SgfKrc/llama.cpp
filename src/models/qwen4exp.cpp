@@ -563,9 +563,44 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     }
 
     // the MTP head reads the hc-wide residual, before the final mixer
+    //
+    // Where this sits relative to the crop is an invariant shared with qwen35 (src/models/qwen35.cpp
+    // captures t_h_nextn after its crop too): when crop_before_nextn() trimmed the last layer,
+    // res_hc already holds only the n_outputs rows by now, so t_h_nextn is narrowed *before* it is
+    // captured. What differs is what is captured -- qwen35 takes the normed rows, this file takes
+    // the residual before the final mixer, which is the whole point of the MTP block -- but a
+    // capture that happened before the crop would leave the two files with different row counts for
+    // the same channel, which nothing downstream could see from either file alone. (crop_after_nextn
+    // below is the opposite order, and it exists because the *unmasked* nextn channel wants a row
+    // per batch token rather than per output row.)
     res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
     cb(res->t_h_nextn, "h_nextn", -1);
     ggml_build_forward_expand(gf, res->t_h_nextn);
+
+    // Register the last layer's residual as t_layer_inp[n_layer]: the segment-boundary exit.
+    //
+    // The loop above fills t_layer_inp[0..n_layer-1] with the *collapsed* [n_embd, T] mean of the
+    // streams (hc_stream_mean, "layer_inp" below), because the DFlash drafters read those rows at
+    // n_embd. That collapse is exactly what a split hop must NOT carry: the next segment's
+    // per-stream gamma (w_norm, {n_embd, hc}) and its hc_down both work on the four streams
+    // separately, so handing over their mean throws away the difference between them and every
+    // downstream layer computes the wrong residual. The boundary therefore exports the whole
+    // [n_embd, hc, T] residual, i.e. n_embd_out() = n_embd * dsv4_hc_mult wide (8192 for Qwen4).
+    //
+    // Without this entry t_layer_inp[n_layer] stays null and llama_set_embeddings_layer_inp(
+    // n_layer) aborts in extract_layer_inputs -- a chain head has no other exit.
+    //
+    // This slot needs a row per *token*, which is the chain head's contract and not something this
+    // builder can check: a head is built with cparams.embeddings = true (common.cpp, both head
+    // roles), which marks every token an output row, so crop_before_nextn() is false and res_hc
+    // still holds every row here. A caller that arms this slot without that contract gets a tensor
+    // with fewer rows than tokens, and extract_layer_inputs() refuses it loudly (nfloats %
+    // n_tokens != 0) instead of copying a prefix. Note also that the device variant of this
+    // channel cannot carry it: build_layer_inp_dev() asserts src->ne[0] == n_embd, so the 8192-wide
+    // boundary is host-only until that buffer is sized per slot.
+    res->t_layer_inp[n_layer] = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
+    cb(res->t_layer_inp[n_layer], "layer_inp_last", n_layer);
+    ggml_build_forward_expand(gf, res->t_layer_inp[n_layer]);
 
     if (crop_after_nextn(inp_out_ids)) {
         res_hc = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, res_hc->ne[2]);
