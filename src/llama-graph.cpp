@@ -2915,8 +2915,15 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // we use ggml_build_forward_order to make the GET_ROWS ops stick at the beginning of the compute graph
     // this way the embeddings remain in the host buffer, and the GET_ROWS run before any other computations
     {
-        embd0 = ggml_get_rows(ctx0, tok_embd, inp->tokens);
-        ggml_build_forward_order(gf, embd0);
+        // A relay segment has no token embedding: the loader does not read
+        // `tok_embd` when the layer range does not start at 0 (needs_tok_embd()), so this
+        // tensor is null there. The GET_ROWS below is forced into the graph by
+        // ggml_build_forward_order regardless of which branch `idx` later selects, so it
+        // cannot stay unconditional. Such a segment only ever arrives as raw hidden.
+        if (tok_embd != nullptr) {
+            embd0 = ggml_get_rows(ctx0, tok_embd, inp->tokens);
+            ggml_build_forward_order(gf, embd0);
+        }
 
         embd1 = inp->embd;
 
@@ -2975,71 +2982,83 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // ref: https://github.com/ggml-org/llama.cpp/pull/18550
     std::array<ggml_tensor *, 3> inps = {};
 
-    // token embeddings path (ubatch.token != nullptr)
-    inps[0] = build_tok(embd0, inp->tokens);
+    ggml_tensor * cur = nullptr;
 
-    // vector embeddings path
-    inps[1] = embd1;
+    if (embd0 == nullptr) {
+        // No token path exists (relay segment): the hidden input is the only
+        // one, so there is nothing to select between.
+        GGML_ASSERT(!ubatch.token && "a context with no token embedding received tokens");
+        cur = embd1;
+    } else {
+        // token embeddings path (ubatch.token != nullptr)
+        inps[0] = build_tok(embd0, inp->tokens);
 
-    assert(ggml_are_same_shape (inps[0], inps[1]));
-    assert(ggml_are_same_stride(inps[0], inps[1]));
+        // vector embeddings path
+        inps[1] = embd1;
 
-    if (has_mixed) {
-        inp->mixed_slots = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tok_rows);
-        cb(inp->mixed_slots, "inp_mixed_slots", -1);
-        ggml_set_input(inp->mixed_slots);
+        assert(ggml_are_same_shape (inps[0], inps[1]));
+        assert(ggml_are_same_stride(inps[0], inps[1]));
 
-        inp->mixed_embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, ubatch.n_tokens);
-        cb(inp->mixed_embd, "inp_mixed_embd", -1);
-        ggml_set_input(inp->mixed_embd);
+        if (has_mixed) {
+            inp->mixed_slots = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tok_rows);
+            cb(inp->mixed_slots, "inp_mixed_slots", -1);
+            ggml_set_input(inp->mixed_slots);
 
-        ggml_tensor * embd_mixed = build_tok(embd2, inp->mixed_tokens);
-        if (backend_embd) {
-            inps[2] = ggml_set_rows(ctx0, inp->mixed_embd, embd_mixed, inp->mixed_slots);
-        }
+            inp->mixed_embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, ubatch.n_tokens);
+            cb(inp->mixed_embd, "inp_mixed_embd", -1);
+            ggml_set_input(inp->mixed_embd);
 
-        // find the backend that runs the GET_ROWS, same rule as the scheduler
-        // note: is_host is not enough, device buffers can be host buffers too (ex: hexagon)
-        ggml_backend_t backend_tok = nullptr;
-        if (tok_embd->buffer) {
-            ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(tok_embd->buffer);
-            for (int i = 0; i < ggml_backend_sched_get_n_backends(sched) && !backend_tok; ++i) {
-                ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
-                if (ggml_backend_supports_buft(backend, buft) && ggml_backend_supports_op(backend, embd2)) {
-                    backend_tok = backend;
+            ggml_tensor * embd_mixed = build_tok(embd2, inp->mixed_tokens);
+            if (backend_embd) {
+                inps[2] = ggml_set_rows(ctx0, inp->mixed_embd, embd_mixed, inp->mixed_slots);
+            }
+
+            // find the backend that runs the GET_ROWS, same rule as the scheduler
+            // note: is_host is not enough, device buffers can be host buffers too (ex: hexagon)
+            ggml_backend_t backend_tok = nullptr;
+            if (tok_embd->buffer) {
+                ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(tok_embd->buffer);
+                for (int i = 0; i < ggml_backend_sched_get_n_backends(sched) && !backend_tok; ++i) {
+                    ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+                    if (ggml_backend_supports_buft(backend, buft) && ggml_backend_supports_op(backend, embd2)) {
+                        backend_tok = backend;
+                    }
                 }
             }
-        }
 
-        // for device input, move the text rows to the embeddings
-        if (backend_embd && ggml_backend_supports_op(backend_embd, inps[2])) {
-            ggml_backend_sched_set_tensor_backend(sched, inp->mixed_embd, backend_embd);
-            ggml_backend_sched_set_tensor_backend(sched, inps[2], backend_embd);
-        } else {
-            ggml_tensor * embd_dup = ggml_dup(ctx0, inp->mixed_embd);
-            inps[2] = ggml_set_rows(ctx0, embd_dup, embd_mixed, inp->mixed_slots);
-            if (tok_no_mm && backend_cpu && backend_tok == backend_cpu) {
-                // keep the same splits as the token path to avoid a graph reallocation
-                ggml_backend_sched_set_tensor_backend(sched, embd_dup, backend_cpu);
-                ggml_backend_sched_set_tensor_backend(sched, inps[2], backend_cpu);
+            // for device input, move the text rows to the embeddings
+            if (backend_embd && ggml_backend_supports_op(backend_embd, inps[2])) {
+                ggml_backend_sched_set_tensor_backend(sched, inp->mixed_embd, backend_embd);
+                ggml_backend_sched_set_tensor_backend(sched, inps[2], backend_embd);
+            } else {
+                ggml_tensor * embd_dup = ggml_dup(ctx0, inp->mixed_embd);
+                inps[2] = ggml_set_rows(ctx0, embd_dup, embd_mixed, inp->mixed_slots);
+                if (tok_no_mm && backend_cpu && backend_tok == backend_cpu) {
+                    // keep the same splits as the token path to avoid a graph reallocation
+                    ggml_backend_sched_set_tensor_backend(sched, embd_dup, backend_cpu);
+                    ggml_backend_sched_set_tensor_backend(sched, inps[2], backend_cpu);
+                }
             }
+
+            assert(ggml_are_same_shape (inps[0], inps[2]));
+            assert(ggml_are_same_stride(inps[0], inps[2]));
         }
 
-        assert(ggml_are_same_shape (inps[0], inps[2]));
-        assert(ggml_are_same_stride(inps[0], inps[2]));
+        const int idx = ubatch.is_mixed() ? 2 : ubatch.token ? 0 : 1;
+
+        cur = ggml_build_forward_select(gf, inps.data(), has_mixed ? 3 : 2, idx);
+
+        // keep the CPU -> GPU split for token lookup even when the batch only has embeddings
+        if (backend_embd && tok_no_mm && tok_embd->buffer && !ggml_backend_supports_buft(backend_embd, ggml_backend_buffer_get_type(tok_embd->buffer))) {
+            auto * tok = ggml_dup(ctx0, inps[0]);
+            ggml_backend_sched_set_tensor_backend(sched, tok, backend_embd);
+            ggml_build_forward_order(gf, tok);
+        }
     }
 
-    const int idx = ubatch.is_mixed() ? 2 : ubatch.token ? 0 : 1;
-
-    ggml_tensor * cur = ggml_build_forward_select(gf, inps.data(), has_mixed ? 3 : 2, idx);
-
-    // keep the CPU -> GPU split for token lookup even when the batch only has embeddings
-    if (backend_embd && tok_no_mm && tok_embd->buffer && !ggml_backend_supports_buft(backend_embd, ggml_backend_buffer_get_type(tok_embd->buffer))) {
-        auto * tok = ggml_dup(ctx0, inps[0]);
-        ggml_backend_sched_set_tensor_backend(sched, tok, backend_embd);
-        ggml_build_forward_order(gf, tok);
-    }
-
+    // Both paths above produce an n_embd_inp wide tensor: `inp->embd` is allocated that
+    // way for every context and build_tok pads the token path to match. Narrow once, here, so the
+    // relay branch (which has no token path) cannot skip it.
     if (n_embd_inp != n_embd) {
         cur = ggml_view_2d(ctx0, cur, n_embd, n_tokens, cur->nb[1], 0);
     }
