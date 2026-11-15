@@ -365,6 +365,13 @@ extern "C" {
         bool no_host;         // bypass host buffer allowing extra buffers to be used
         bool no_alloc;        // only load metadata and simulate memory allocations
         bool load_mtp;        // whether to load MTP layers
+
+        // Load only source layers [split_layer_lo, split_layer_hi) and expose them as this model's local layers 0..N-1.
+        // A split context loads several ranges inside one process, so the range cannot come from LLAMA_LAYER_RANGE
+        // (process wide); that env var stays the fallback for one-process-per-stage entry points.
+        // Both -1 means the whole model, which is the only value that behaves as before.
+        int32_t split_layer_lo;
+        int32_t split_layer_hi;
     };
 
     struct llama_sampler_seq_config {
@@ -382,6 +389,10 @@ extern "C" {
         uint32_t n_rs_seq;              // number of recurrent-state snapshots per seq for rollback (0 = no rollback) [EXPERIMENTAL]
         uint32_t n_outputs_max;         // max outputs in a ubatch (0 = n_batch)
         uint32_t n_outputs_max_per_seq; // max outputs per sequence (0 = n_outputs_max)
+        // The most result rows one decode frame may answer (--split-verify-rows). Both ends of a split
+        // chain must agree on it: a tail sizes its logits buffer from it, and a head uses it to bound a
+        // verify frame. 0 = the default (17).
+        uint32_t split_verify_rows;
         int32_t  n_threads;             // number of threads to use for generation
         int32_t  n_threads_batch;       // number of threads to use for batch processing
 
@@ -1203,6 +1214,14 @@ extern "C" {
 
     // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
     LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
+
+    // Width in floats of one row of the buffer llama_get_embeddings_layer_inp() returns for layer `lid`,
+    // as the last extraction wrote it; 0 when that slot is not enabled or holds no rows yet.
+    // The slots of one context do not all share a width: a per-layer tap is the collapsed residual
+    // (n_embd, what the DFlash drafters read) while a segment-boundary exit is the whole residual
+    // (n_embd_out, e.g. 4*n_embd for a hyper-connection model). Reading a row at a guessed width is
+    // how a consumer ends up with a valid-looking but wrong vector, so ask instead of assuming.
+    LLAMA_API uint32_t llama_get_embeddings_layer_inp_row_width(struct llama_context * ctx, uint32_t lid);
 
     // Write the enabled layer inputs to a device buffer [n_layer_inp*n_embd, n_batch] instead of host memory.
     // Row r holds the token at batch index r, layers in ascending layer id order.
